@@ -1,0 +1,397 @@
+(function () {
+    /*
+     * Fake Mute & Deafen - a Vendetta/Revenge plugin for Endcord Mobile
+     *
+     * Others see you muted or deafened while your microphone keeps working and
+     * you keep hearing everyone.
+     *
+     * It only rewrites the voice state the client sends to Discord (gateway op
+     * 4): the flags self_mute and self_deaf. The audio engine is never touched,
+     * no track is disabled and nothing is muted locally.
+     *
+     * While you are in a call two round buttons float on the right of the
+     * screen, above every Discord screen, so it can be switched mid-call.
+     *
+     * Local only: no network requests of its own, no account data, no token.
+     */
+    "use strict";
+
+    var React = vendetta.metro.common.React;
+    var RN = vendetta.metro.common.ReactNative;
+    var Forms = vendetta.ui.components.Forms;
+    var logger = vendetta.logger;
+    var st = vendetta.plugin.storage;
+
+    function def(k, v) { if (st[k] === undefined || st[k] === null) st[k] = v; }
+    def("fakeMute", false);
+    def("fakeDeaf", false);
+    def("showButtons", true);
+    def("keepAlive", true);
+
+    var diag = { hook: "not tried", socket: "none yet", call: "unknown", buttons: "not tried" };
+
+    /* ------------------------------------------------------------------ *
+     * Discord's stores
+     * ------------------------------------------------------------------ */
+
+    function store(name) {
+        try { return vendetta.metro.findByStoreName(name); } catch (e) { return null; }
+    }
+
+    // The last call Discord itself announced, seen on the gateway. Once Discord has said anything
+    // about the call, that is the truth; the stores are only used before the first message.
+    var seenChannelId = null;
+    var seenKnown = false;
+
+    function voiceChannelId() {
+        if (seenKnown) return seenChannelId;
+        var s = store("SelectedChannelStore");
+        try {
+            var id = s && s.getVoiceChannelId ? s.getVoiceChannelId() : null;
+            if (id) return id;
+        } catch (e) { /* next way */ }
+        var m = store("MediaEngineStore");
+        try {
+            var id2 = m && m.getVoiceChannelId ? m.getVoiceChannelId() : null;
+            if (id2) return id2;
+        } catch (e) { /* nothing left */ }
+        return null;
+    }
+
+    // The state Discord itself would send, with the real mute flags
+    function realState() {
+        var cid = voiceChannelId();
+        if (!cid) return null;
+        var channels = store("ChannelStore");
+        var media = store("MediaEngineStore");
+        var ch = null;
+        try { ch = channels && channels.getChannel ? channels.getChannel(cid) : null; } catch (e) { ch = null; }
+        return {
+            guild_id: ch && ch.guild_id ? ch.guild_id : null,
+            channel_id: cid,
+            self_mute: !!(media && media.isSelfMute && media.isSelfMute()),
+            self_deaf: !!(media && media.isSelfDeaf && media.isSelfDeaf()),
+            self_video: !!(media && media.isVideoEnabled && media.isVideoEnabled())
+        };
+    }
+
+    /* ------------------------------------------------------------------ *
+     * The gateway: rewrite the outgoing voice state
+     * ------------------------------------------------------------------ */
+
+    var socket = null;
+    var originalSend = null;
+    var patchedProto = null;
+
+    function looksLikeVoiceState(data) {
+        return typeof data === "string" && data.length < 4000 && data.indexOf('"op":4') >= 0;
+    }
+
+    function rewrite(data) {
+        var msg = JSON.parse(data);
+        if (!msg || msg.op !== 4 || !msg.d || typeof msg.d !== "object") return null;
+        if (!st.fakeMute && !st.fakeDeaf) return null;
+        msg.d.self_mute = true;
+        if (st.fakeDeaf) msg.d.self_deaf = true;
+        return JSON.stringify(msg);
+    }
+
+    function hook() {
+        var WS = null;
+        try { WS = typeof WebSocket !== "undefined" ? WebSocket : (typeof global !== "undefined" ? global.WebSocket : null); } catch (e) { WS = null; }
+        if (!WS || !WS.prototype || typeof WS.prototype.send !== "function") {
+            diag.hook = "no websocket in reach";
+            return;
+        }
+        if (patchedProto === WS.prototype && originalSend) {
+            diag.hook = "on";
+            return;
+        }
+        originalSend = WS.prototype.send;
+        WS.prototype.send = function (data) {
+            try {
+                if (looksLikeVoiceState(data)) {
+                    socket = this;
+                    diag.socket = "found";
+                    try {
+                        var seen = JSON.parse(data);
+                        if (seen && seen.op === 4 && seen.d) {
+                            seenChannelId = seen.d.channel_id || null;
+                            seenKnown = true;
+                            diag.call = seenChannelId ? "in a call" : "not in a call";
+                        }
+                    } catch (e) { /* not ours to read */ }
+                    var out = rewrite(data);
+                    if (out) return originalSend.call(this, out);
+                }
+            } catch (e) { /* pass it through untouched */ }
+            return originalSend.call(this, data);
+        };
+        patchedProto = WS.prototype;
+        diag.hook = "on";
+    }
+
+    function unhook() {
+        try {
+            if (patchedProto && originalSend && patchedProto.send !== originalSend) patchedProto.send = originalSend;
+        } catch (e) { /* ignore */ }
+        patchedProto = null;
+        originalSend = null;
+        socket = null;
+    }
+
+    // Sends the voice state again, so a switch applies to the call you are in
+    function reapply() {
+        try {
+            hook();
+            var state = realState();
+            diag.call = state ? "in a call" : "not in a call";
+            if (!state || !socket) return false;
+            socket.send(JSON.stringify({ op: 4, d: state }));
+            diag.socket = "sent";
+            return true;
+        } catch (e) {
+            logger.error("[FakeMute] couldn't send the voice state: " + (e && e.message ? e.message : e));
+            return false;
+        }
+    }
+
+    function setFake(mute, deaf) {
+        st.fakeMute = !!mute;
+        st.fakeDeaf = !!deaf;
+        reapply();
+    }
+
+    var timer = null;
+    function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+    function startTimer() {
+        stopTimer();
+        if (!st.keepAlive) return;
+        timer = setInterval(function () {
+            if (!st.fakeMute && !st.fakeDeaf) return;
+            if (!voiceChannelId()) return;
+            reapply();
+        }, 30000);
+    }
+
+    /* ------------------------------------------------------------------ *
+     * The two buttons, over every screen while you are in a call
+     * ------------------------------------------------------------------ */
+
+    var overlayApiCache = null;
+    var overlaySource = "not found";
+
+    function usableOverlay(mod) {
+        if (!mod) return null;
+        if (typeof mod.addOverlay === "function") return mod;
+        if (mod.default && typeof mod.default.addOverlay === "function") return mod.default;
+        return null;
+    }
+
+    // The app's own module table, the one it hands plugins as metro.modules
+    function moduleTable() {
+        try { if (vendetta.metro && vendetta.metro.modules) return vendetta.metro.modules; } catch (e) { /* ignore */ }
+        try { if (typeof window !== "undefined" && window.modules) return window.modules; } catch (e) { /* ignore */ }
+        try { if (typeof global !== "undefined" && global.modules) return global.modules; } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    // Loads a module the app has not touched yet, by its id in the table
+    function requireById(id) {
+        try {
+            if (typeof window !== "undefined" && typeof window.__r === "function") return window.__r(Number(id));
+        } catch (e) { /* nothing to load with */ }
+        return null;
+    }
+
+    function fromModuleTable() {
+        var mods = moduleTable();
+        if (!mods) return null;
+        var byProps = null, byPath = null, pathId = null;
+        for (var k in mods) {
+            var m = mods[k];
+            if (!m) continue;
+            var p = typeof m.__filePath === "string" ? m.__filePath : "";
+            if (!pathId && /(^|\/)overlay\.(tsx|ts|js|jsx)$/.test(p)) pathId = k;
+            var api = usableOverlay(m.exports);
+            if (!api) continue;
+            if (!byProps) byProps = api;
+            if (String(pathId) === String(k)) { byPath = api; break; }
+        }
+        if (!byPath && pathId != null) {
+            var loaded = usableOverlay(requireById(pathId));
+            if (loaded) { overlaySource = "on (by file, loaded)"; return loaded; }
+        }
+        if (byPath) { overlaySource = "on (by file)"; return byPath; }
+        if (byProps) { overlaySource = "on (module table)"; return byProps; }
+        return null;
+    }
+
+    function overlayApi() {
+        if (overlayApiCache) return overlayApiCache;
+        try {
+            var a = usableOverlay(vendetta.metro.findByProps("addOverlay", "onTouch"));
+            if (a) { overlayApiCache = a; overlaySource = "on (search)"; return a; }
+        } catch (e) { /* next way */ }
+        try {
+            var b = usableOverlay(vendetta.metro.findByProps("addOverlay"));
+            if (b) { overlayApiCache = b; overlaySource = "on (loose search)"; return b; }
+        } catch (e) { /* next way */ }
+        var c = fromModuleTable();
+        if (c) { overlayApiCache = c; return c; }
+        overlaySource = "not found";
+        return null;
+    }
+
+    function round(label, on, onPress) {
+        return React.createElement(RN.TouchableOpacity, {
+            onPress: onPress,
+            accessibilityLabel: label === "🎤" ? "Fake mute" : "Fake deafen",
+            style: {
+                width: 48,
+                height: 48,
+                borderRadius: 24,
+                marginTop: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: on ? "#ED4245" : "rgba(0,0,0,0.62)",
+                borderWidth: 2,
+                borderColor: on ? "#FFFFFF" : "rgba(255,255,255,0.35)"
+            }
+        }, React.createElement(RN.Text, { style: { fontSize: 20 } }, label));
+    }
+
+    function Control() {
+        try { vendetta.storage.useProxy(st); } catch (e) { /* older runtime: no live redraw */ }
+        var tick = React.useState(0)[1];
+        React.useEffect(function () {
+            var t = setInterval(function () { tick(function (n) { return n + 1; }); }, 2000);
+            return function () { clearInterval(t); };
+        }, []);
+
+        var inCall = !!voiceChannelId();
+        diag.call = inCall ? "in a call" : "not in a call";
+        if (!inCall) return null;
+
+        return React.createElement(RN.View, {
+            pointerEvents: "box-none",
+            style: { position: "absolute", right: 10, bottom: 170, alignItems: "center" }
+        },
+            round("🎤", !!st.fakeMute, function () { setFake(!st.fakeMute, st.fakeDeaf); }),
+            round("🎧", !!st.fakeDeaf, function () { setFake(st.fakeDeaf ? st.fakeMute : true, !st.fakeDeaf); })
+        );
+    }
+
+    var removeOverlay = null;
+    function showButtons() {
+        if (removeOverlay) { diag.buttons = "on"; return; }
+        var api = overlayApi();
+        if (!api || typeof api.addOverlay !== "function") { diag.buttons = "not found"; return; }
+        try {
+            removeOverlay = api.addOverlay("fake-mute-buttons", Control);
+            diag.buttons = overlaySource;
+        } catch (e) {
+            diag.buttons = "failed";
+            logger.error("[FakeMute] overlay failed: " + (e && e.message ? e.message : e));
+        }
+    }
+
+    function hideButtons() {
+        try { if (removeOverlay) removeOverlay(); } catch (e) { /* ignore */ }
+        removeOverlay = null;
+        diag.buttons = "off";
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Settings
+     * ------------------------------------------------------------------ */
+
+    function Settings() {
+        vendetta.storage.useProxy(st);
+        var h = React.createElement;
+
+        return h(RN.ScrollView, { style: { flex: 1 }, contentContainerStyle: { paddingBottom: 40 } },
+            h(RN.View, { style: { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 } },
+                h(Forms.FormText, { style: { fontSize: 11, letterSpacing: 0.8, opacity: 0.55, marginBottom: 6 } }, "FAKE STATE"),
+                h(Forms.FormText, { style: { fontSize: 15 } },
+                    st.fakeMute || st.fakeDeaf
+                        ? (st.fakeMute && st.fakeDeaf ? "Muted and deafened to others" : st.fakeMute ? "Muted to others" : "Deafened to others")
+                        : "Showing your real state"),
+                h(Forms.FormText, { style: { fontSize: 12, opacity: 0.65, marginTop: 4 } },
+                    "Your mic keeps working and you still hear everyone.")
+            ),
+            h(Forms.FormSection, { title: "Switches" },
+                h(Forms.FormSwitchRow, {
+                    label: "Fake mute",
+                    subLabel: "Others see you muted, they still hear you",
+                    value: !!st.fakeMute,
+                    onValueChange: function (v) { setFake(v, st.fakeDeaf); }
+                }),
+                h(Forms.FormSwitchRow, {
+                    label: "Fake deafen",
+                    subLabel: "Others see you deafened, you still hear them",
+                    value: !!st.fakeDeaf,
+                    onValueChange: function (v) { setFake(v ? true : st.fakeMute, v); }
+                }),
+                h(Forms.FormSwitchRow, {
+                    label: "Keep it applied",
+                    subLabel: "Sends it again every 30 seconds while you are in a call",
+                    value: !!st.keepAlive,
+                    onValueChange: function (v) { st.keepAlive = v; startTimer(); }
+                })
+            ),
+            h(Forms.FormSection, { title: "Buttons in the call" },
+                h(Forms.FormSwitchRow, {
+                    label: "Floating buttons",
+                    subLabel: "A mic and a headphone button on the right of the screen, only while you are in a call",
+                    value: !!st.showButtons,
+                    onValueChange: function (v) {
+                        st.showButtons = v;
+                        if (v) showButtons(); else hideButtons();
+                    }
+                }),
+                h(Forms.FormRow, {
+                    label: "Buttons",
+                    subLabel: diag.buttons,
+                    trailing: Forms.FormRow.Arrow,
+                    onPress: function () { hideButtons(); showButtons(); }
+                })
+            ),
+            h(Forms.FormSection, { title: "Status" },
+                h(Forms.FormRow, { label: "Voice hook", subLabel: diag.hook + ", " + diag.socket }),
+                h(Forms.FormRow, { label: "Call", subLabel: diag.call }),
+                h(Forms.FormRow, {
+                    label: "Send it now",
+                    subLabel: "Re-sends the state to the call you are in",
+                    trailing: Forms.FormRow.Arrow,
+                    onPress: function () { reapply(); }
+                })
+            )
+        );
+    }
+
+    return {
+        onLoad: function () {
+            try {
+                hook();
+                if (st.showButtons) showButtons();
+                startTimer();
+                if (st.fakeMute || st.fakeDeaf) reapply();
+            } catch (e) {
+                logger.error("[FakeMute] load: " + (e && e.message ? e.message : e));
+            }
+        },
+        onUnload: function () {
+            try {
+                stopTimer();
+                hideButtons();
+                var wasFake = st.fakeMute || st.fakeDeaf;
+                st.fakeMute = false;
+                st.fakeDeaf = false;
+                if (wasFake) reapply();
+                unhook();
+            } catch (e) { /* nothing left to clean up */ }
+        },
+        settings: Settings
+    };
+})();
