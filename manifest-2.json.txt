@@ -1,0 +1,11 @@
+{
+    "name": "Fake Mute & Deafen",
+    "description": "Appear muted or deafened while your mic and sound keep working. Two floating buttons while you are in a call.",
+    "authors": [
+        {
+            "name": "anas"
+        }
+    ],
+    "main": "index.js-29a96ee5.txt",
+    "hash": "b75cd26513344ccf4b17550853e912e0b58ffcc854e94f2ffd3216a93f5aa483"
+}
